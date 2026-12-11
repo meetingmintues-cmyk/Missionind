@@ -440,15 +440,18 @@ body,.card,header.top,nav.tabs{transition:background-color .4s,color .4s,border-
 /* =========================================================
    CONFIG — change these if the sheet moves
    ========================================================= */
-const CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSGS-32-4iubkYnUkDt-npbqz14y8zqcOU_g2rKL4aJjkWXjWoWFqSRdGpe34HuLdCCxv7zFfeRBf6F/pub?output=csv";
+const SHEET_ID   = "1XIYT5CyvR8s-uplbE7R1zKV6ds56NzCwMOUAOK1M9ec";   // from the sheet's /edit link
+const SHEET_TAB  = "AM";
+// 1st choice: Google's query endpoint — reflects edits within seconds (sheet must be "Anyone with the link can view")
+const FAST_URL   = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet=${encodeURIComponent(SHEET_TAB)}`;
+// 2nd choice: the "Publish to web" CSV — always works but Google caches it for ~5 minutes
+const CSV_URL    = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSGS-32-4iubkYnUkDt-npbqz14y8zqcOU_g2rKL4aJjkWXjWoWFqSRdGpe34HuLdCCxv7zFfeRBf6F/pub?output=csv";
 const FOCUS_SOURCE = "INDUS";          // "IND" = Indus
 const HIRING_TARGET = 0;               // set a number (e.g. 50) to show progress vs target; 0 = hide target ring
-const AUTO_REFRESH_MIN = 5;
+const REFRESH_SEC = 15;              // how often to check the sheet while the page is open
 
 /* Snapshot of the sheet (tab "AM") — used only if the live fetch fails */
-const SNAPSHOT_CSV = `SI No,Source,Department,Designation,Recruting Date,Name,Experience,Age,Current Salary,Offered Salary,Expected Joining Date
-1,INDUS,SALE,DSE,,,,,,,
-2,KVR,SERVICE,MS,,,,,,,`;
+const SNAPSHOT_CSV = `SI No,Source,Department,Designation,Recruting Date,Name,Experience,Age,Current Salary,Offered Salary,Expected Joining Date`;
 
 /* Sample data, only shown when the CEO taps "Preview with sample data" */
 const DEMO_CSV = `SI No,Source,Department,Designation,Recruting Date,Name,Experience,Age,Current Salary,Offered Salary,Expected Joining Date
@@ -531,30 +534,56 @@ const avg = a => a.length? a.reduce((x,y)=>x+y,0)/a.length : null;
 const colorFor = (()=>{ const m={}; let i=0; return k=>{ if(isInd(k)) return "#ff6b1a"; if(!m[k]){ m[k]=PALETTE[1+(i++%(PALETTE.length-1))]; } return m[k]; }; })();
 
 /* ---------- LOAD ---------- */
+let loading=false, lastText=null, lastMode=null, SRC="";
+async function fetchCSV(url){
+  const ctl=new AbortController(), to=setTimeout(()=>ctl.abort(),10000);
+  try{
+    const res=await fetch(url+(url.includes("?")?"&":"?")+"_="+Date.now(),{signal:ctl.signal,cache:"no-store"});
+    if(!res.ok) throw new Error("HTTP "+res.status);
+    const t=await res.text();
+    if(/^\s*<|google\.visualization/i.test(t.slice(0,200))) throw new Error("Not CSV (is the sheet shared as 'Anyone with the link'?)");
+    const rows=toRows(t);                         // throws if header row is missing
+    return {t,rows};
+  } finally { clearTimeout(to); }
+}
 async function load(manual){
+  if(loading) return; loading=true;
   const btn=$("#refresh"); btn.classList.add("spin");
-  if(DEMO){ ROWS=toRows(DEMO_CSV); MODE="demo"; }
-  else {
-    try{
-      const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),12000);
-      const res=await fetch(CSV_URL+"&_="+Date.now(),{signal:ctl.signal,cache:"no-store"}); clearTimeout(to);
-      if(!res.ok) throw new Error(res.status);
-      const t=await res.text(); if(/<html/i.test(t.slice(0,300))) throw new Error("Not CSV");
-      ROWS=toRows(t); MODE="live";
-    }catch(e){ console.warn("Live fetch failed, using snapshot:",e); ROWS=toRows(SNAPSHOT_CSV); MODE="snapshot"; }
-  }
-  lastLoaded=new Date(); setStatus(); render();
-  setTimeout(()=>btn.classList.remove("spin"),400);
-  if(manual) toast(MODE==="live"?"Data refreshed from Google Sheet":MODE==="demo"?"Showing sample data":"Offline — showing saved snapshot");
+  let text, rows, mode;
+  try{
+    if(DEMO){ text=DEMO_CSV; rows=toRows(DEMO_CSV); mode="demo"; }
+    else {
+      for(const [url,name] of [[FAST_URL,"fast"],[CSV_URL,"published"]]){
+        try{ const r=await fetchCSV(url); text=r.t; rows=r.rows; mode="live"; SRC=name; break; }
+        catch(e){ console.warn(`[MISSION IND] ${name} link failed:`,e.message||e); }
+      }
+      if(!rows){
+        if(lastMode==="live"){ mode="stale"; }      // keep last good live data on a network blip
+        else { text=SNAPSHOT_CSV; rows=toRows(SNAPSHOT_CSV); mode="snapshot"; }
+      }
+    }
+    lastLoaded=new Date();
+    const changed = mode!=="stale" && (text!==lastText || mode!==lastMode);
+    if(mode==="stale"){ MODE="stale"; setStatus(); }
+    else {
+      MODE=mode; lastMode=mode;
+      const first=lastText==null; if(changed){ lastText=text; ROWS=rows; }
+      setStatus();
+      if(changed){ render(); if(!first&&!manual&&mode==="live") toast("Sheet updated"); }
+    }
+    if(manual) toast(MODE==="live"?(changed?"Updated from Google Sheet":"Already up to date"):MODE==="demo"?"Showing sample data":MODE==="stale"?"Connection lost, showing last data":"Offline, showing saved snapshot");
+  }catch(e){ console.error("[MISSION IND] load error",e); if(manual) toast("Couldn't refresh, will retry"); }
+  finally{ loading=false; setTimeout(()=>btn.classList.remove("spin"),400); }
 }
 function setStatus(){
   const dot=$("#dot"), st=$("#statusText"), b=$("#banner");
   const t=lastLoaded.toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"});
   dot.className="dot "+(MODE==="live"?"live":MODE==="demo"?"":"off");
-  st.textContent = MODE==="live"?"Live · "+t : MODE==="demo"?"Sample data":"Snapshot";
+  st.textContent = MODE==="live"?"Live · "+t : MODE==="demo"?"Sample data":MODE==="stale"?"Reconnecting…":"Snapshot";
   $("#foot").textContent = (MODE==="live"?"Live from Google Sheet, updated ":MODE==="demo"?"Sample data, ":"Saved snapshot, ")+t;
   if(DEMO){ b.className="banner show"; b.innerHTML=`<span>🔥 You're viewing <b>sample data</b> to preview the dashboard.</span><button id="demoOff">Back to live</button>`; $("#demoOff").onclick=()=>{DEMO=false;load(true)}; }
-  else if(ROWS.length<4){ b.className="banner show"; b.innerHTML=`<span>Only ${ROWS.length} hire${ROWS.length===1?"":"s"} in the sheet so far${MODE==="snapshot"?" (offline snapshot)":""}. Charts fill up as the team adds rows.</span><button id="demoOn">Preview with sample data</button>`; $("#demoOn").onclick=()=>{DEMO=true;load(true)}; }
+  else if(MODE==="stale"){ b.className="banner show"; b.innerHTML=`<span>Connection lost. Showing the last data loaded; retrying automatically.</span><button id="retry">Retry now</button>`; $("#retry").onclick=()=>load(true); }
+  else if(ROWS.length<4){ b.className="banner show"; b.innerHTML=`<span>${ROWS.length?`Only ${ROWS.length} hire${ROWS.length===1?"":"s"} in the sheet so far`:"The sheet has no hires yet"}${MODE==="snapshot"?" (offline snapshot)":""}. Charts fill up as the team adds rows.</span><button id="demoOn">Preview with sample data</button>`; $("#demoOn").onclick=()=>{DEMO=true;load(true)}; }
   else if(MODE==="snapshot"){ b.className="banner show"; b.innerHTML=`<span>Couldn't reach the Google Sheet. Showing the saved snapshot.</span><button id="retry">Retry</button>`; $("#retry").onclick=()=>load(true); }
   else b.className="banner";
 }
@@ -975,8 +1004,10 @@ $("#refresh").onclick=()=>load(true);
 
 /* ---------- BOOT ---------- */
 load();
-setInterval(()=>{ if(!DEMO && document.visibilityState==="visible") load(); }, AUTO_REFRESH_MIN*60*1000);
-document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && !DEMO && Date.now()-lastLoaded>60000) load(); });
+setInterval(()=>{ if(!DEMO && document.visibilityState==="visible") load(); }, REFRESH_SEC*1000);
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && !DEMO) load(); });
+window.addEventListener("focus",()=>{ if(!DEMO && Date.now()-(lastLoaded||0)>5000) load(); });
+window.addEventListener("online",()=>{ if(!DEMO) load(); });
 </script>
 </body>
 </html>
